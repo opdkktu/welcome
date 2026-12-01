@@ -1,0 +1,510 @@
+<!DOCTYPE html>
+<html lang="ms">
+
+<head>
+
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<meta name="robots" content="noindex,nofollow">
+
+<title>Welcome 2</title>
+
+<style>
+
+*{
+  margin:0;
+  padding:0;
+  box-sizing:border-box;
+}
+
+html,
+body{
+  width:100%;
+  height:100%;
+  overflow:hidden;
+  background:#000;
+  font-family:Arial,sans-serif;
+}
+
+/* camera is only used for detection, never shown */
+
+#webcam{
+  position:fixed;
+  width:1px;
+  height:1px;
+  opacity:0;
+  pointer-events:none;
+}
+
+/* ---------- welcome screen ---------- */
+
+#welcomeScreen{
+  position:fixed;
+  inset:0;
+
+  display:flex;
+  justify-content:center;
+  align-items:center;
+
+  background:#000;
+
+  opacity:0;
+  visibility:hidden;
+
+  transition:
+    opacity .5s ease,
+    visibility .5s ease;
+}
+
+#welcomeScreen.show{
+  opacity:1;
+  visibility:visible;
+}
+
+#welcomeImage{
+  max-width:92%;
+  max-height:92%;
+
+  transform:scale(.92);
+  transition:transform .8s ease;
+}
+
+#welcomeScreen.show #welcomeImage{
+  transform:scale(1);
+}
+
+/* shown only if welcome2.png cannot be loaded */
+
+#welcomeFallback{
+  display:none;
+
+  color:#fff;
+  font-size:8vh;
+  font-weight:700;
+  letter-spacing:2px;
+  text-align:center;
+}
+
+#welcomeScreen.noimage #welcomeImage{
+  display:none;
+}
+
+#welcomeScreen.noimage #welcomeFallback{
+  display:block;
+}
+
+/* ---------- small status (bottom right) ---------- */
+
+#status{
+  position:fixed;
+  right:16px;
+  bottom:12px;
+
+  color:#444;
+  font-size:13px;
+}
+
+#status.problem{
+  color:#ff9800;
+}
+
+@media (prefers-reduced-motion:reduce){
+  #welcomeScreen,
+  #welcomeImage{
+    transition:none;
+  }
+}
+
+</style>
+
+</head>
+
+<body>
+
+<video
+  id="webcam"
+  autoplay
+  playsinline
+  muted
+></video>
+
+<div id="welcomeScreen">
+  <img
+    id="welcomeImage"
+    src="welcome.png"
+    alt="Selamat datang"
+    onerror="document.getElementById('welcomeScreen').classList.add('noimage')"
+  >
+  <div id="welcomeFallback">Selamat Datang</div>
+</div>
+
+<audio
+  id="welcomeAudio"
+  src="welcome2.mp3"
+  preload="auto"
+></audio>
+
+<div id="status" role="status" aria-live="polite">Starting...</div>
+
+<script type="module">
+
+import {
+  FaceDetector,
+  FilesetResolver
+} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21";
+
+
+/* ============================================================
+   SETTINGS
+============================================================ */
+
+/* Face must fill at least this share of the frame (about 1 metre away). */
+
+const MIN_FACE_AREA = 0.08;
+
+/* Welcome stays on screen at least this long (and until the sound ends). */
+
+const MIN_SHOW_MS = 5000;
+
+/* Safety limit if the sound never ends. */
+
+const MAX_SHOW_MS = 20000;
+
+/* The person must be gone this long before the next greeting. */
+
+const GONE_AFTER_MS = 2000;
+
+const RETRY_MS = 10000;
+
+
+/* ============================================================
+   ELEMENTS / STATE
+============================================================ */
+
+const video = document.getElementById("webcam");
+const audio = document.getElementById("welcomeAudio");
+const welcomeScreen = document.getElementById("welcomeScreen");
+const welcomeImage = document.getElementById("welcomeImage");
+const statusBox = document.getElementById("status");
+
+let detector = null;
+let stream = null;
+let triggered = false;
+let showing = false;
+let lastSeen = 0;
+let wakeLock = null;
+
+
+/* ============================================================
+   HELPERS
+============================================================ */
+
+function setStatus( text, problem ){
+
+  statusBox.textContent = text;
+
+  statusBox.classList.toggle( "problem", !!problem );
+
+}
+
+const delay = ms => new Promise( resolve => setTimeout( resolve, ms ) );
+
+
+/* Missing welcome2.png: show a text greeting instead of a broken image. */
+
+if( welcomeImage.complete && welcomeImage.naturalWidth === 0 ){
+
+  welcomeScreen.classList.add( "noimage" );
+
+}
+
+
+/* ============================================================
+   CAMERA
+============================================================ */
+
+async function startCamera(){
+
+  stopCamera();
+
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: {
+      facingMode: "user",
+      width: { ideal: 640 },
+      height: { ideal: 480 }
+    },
+    audio: false
+  });
+
+  video.srcObject = stream;
+
+  await video.play().catch( () => {} );
+
+  /* Camera unplugged or taken over: start again. */
+
+  stream.getVideoTracks().forEach( track => {
+
+    track.addEventListener( "ended", () => {
+
+      console.warn( "Camera stopped, restarting..." );
+
+      setStatus( "Camera stopped, restarting...", true );
+
+      setTimeout( init, RETRY_MS );
+
+    } );
+
+  } );
+
+}
+
+
+function stopCamera(){
+
+  try{
+    if( stream ){ stream.getTracks().forEach( track => track.stop() ); }
+  }catch( error ){}
+
+  stream = null;
+
+}
+
+
+/* ============================================================
+   KEEP SCREEN ON
+============================================================ */
+
+async function requestWakeLock(){
+
+  if( !( "wakeLock" in navigator ) ){ return; }
+
+  if( wakeLock && !wakeLock.released ){ return; }
+
+  try{
+
+    wakeLock = await navigator.wakeLock.request( "screen" );
+
+  }catch( error ){
+
+    console.warn( "Screen wake lock failed:", error );
+
+  }
+
+}
+
+document.addEventListener( "visibilitychange", () => {
+
+  if( document.visibilityState === "visible" ){ requestWakeLock(); }
+
+} );
+
+setInterval( requestWakeLock, 5 * 60 * 1000 );
+
+
+/* ============================================================
+   WELCOME
+============================================================ */
+
+async function playWelcome(){
+
+  showing = true;
+
+  triggered = true;
+
+  const startedAt = Date.now();
+
+  setStatus( "Visitor detected" );
+
+  welcomeScreen.classList.add( "show" );
+
+  let soundEnded = Promise.resolve();
+
+  try{
+
+    audio.currentTime = 0;
+
+    soundEnded = new Promise( resolve => {
+
+      const done = () => {
+
+        audio.removeEventListener( "ended", done );
+        audio.removeEventListener( "error", done );
+        audio.removeEventListener( "pause", done );
+
+        resolve();
+
+      };
+
+      audio.addEventListener( "ended", done );
+      audio.addEventListener( "error", done );
+      audio.addEventListener( "pause", done );
+
+    } );
+
+    await audio.play();
+
+  }catch( error ){
+
+    /* Blocked or missing sound: the picture still shows. */
+
+    console.warn( "Audio playback problem:", error );
+
+    soundEnded = Promise.resolve();
+
+  }
+
+  /* At least MIN_SHOW_MS, then until the sound ends (max MAX_SHOW_MS). */
+
+  await Promise.race([ soundEnded, delay( MAX_SHOW_MS ) ]);
+
+  const remaining = MIN_SHOW_MS - ( Date.now() - startedAt );
+
+  if( remaining > 0 ){ await delay( remaining ); }
+
+  welcomeScreen.classList.remove( "show" );
+
+  showing = false;
+
+}
+
+
+/* ============================================================
+   HUMAN DETECTION
+============================================================ */
+
+function detectLoop(){
+
+  if( detector && video.readyState >= 2 && video.videoWidth ){
+
+    try{
+
+      const result = detector.detectForVideo( video, performance.now() );
+
+      let closePerson = false;
+
+      if( result.detections.length ){
+
+        const box = result.detections[0].boundingBox;
+
+        const area =
+          ( box.width * box.height ) /
+          ( video.videoWidth * video.videoHeight );
+
+        if( area > MIN_FACE_AREA ){
+
+          closePerson = true;
+
+          lastSeen = Date.now();
+
+        }
+
+      }
+
+      if( closePerson && !triggered && !showing ){
+
+        playWelcome();
+
+      }
+
+      /* Ready again once the person has walked away. */
+
+      if( triggered && !showing && Date.now() - lastSeen > GONE_AFTER_MS ){
+
+        triggered = false;
+
+        setStatus( "Ready" );
+
+      }
+
+    }catch( error ){
+
+      console.warn( "Detection frame skipped:", error );
+
+    }
+
+  }
+
+  requestAnimationFrame( detectLoop );
+
+}
+
+
+/* ============================================================
+   START
+============================================================ */
+
+let starting = false;
+
+async function init(){
+
+  if( starting ){ return; }
+
+  starting = true;
+
+  try{
+
+    setStatus( "Starting camera..." );
+
+    await startCamera();
+
+    if( !detector ){
+
+      setStatus( "Loading detector..." );
+
+      const vision = await FilesetResolver.forVisionTasks(
+        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21/wasm"
+      );
+
+      detector = await FaceDetector.createFromOptions( vision, {
+        baseOptions: {
+          modelAssetPath:
+            "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite"
+        },
+        runningMode: "VIDEO",
+        minDetectionConfidence: 0.6
+      } );
+
+    }
+
+    setStatus( "Ready" );
+
+    requestWakeLock();
+
+  }catch( error ){
+
+    console.error( "Start failed:", error );
+
+    const denied = error && ( error.name === "NotAllowedError" || error.name === "SecurityError" );
+
+    setStatus(
+      denied ? "Camera not allowed. Please allow camera access." : "Cannot start, retrying...",
+      true
+    );
+
+    setTimeout( init, RETRY_MS );
+
+  }finally{
+
+    starting = false;
+
+  }
+
+}
+
+/* First touch / key press lets the browser play sound on kiosks that block it. */
+
+window.addEventListener( "pointerdown", () => {
+
+  audio.muted = false;
+
+}, { once: true } );
+
+detectLoop();
+
+init();
+
+</script>
+
+</body>
+
+</html>
